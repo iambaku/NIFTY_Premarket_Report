@@ -12,6 +12,7 @@ import datetime as dt
 import html
 import io
 import os
+import re
 import sys
 import time
 import zipfile
@@ -144,22 +145,78 @@ def analyse_chain(records, top=3):
 
 
 def pcr_mood(pcr):
+    """Factual wording only: PCR has no universal bullish/bearish level."""
     if pcr is None:
         return ""
-    if pcr >= 1.3:
-        return "very high (put-heavy)"
-    if pcr >= 1.0:
-        return "mildly bullish side"
-    if pcr >= 0.7:
-        return "neutral to mildly bearish side"
-    return "low (call-heavy)"
+    return "(put OI higher than call OI)" if pcr >= 1 else "(call OI higher than put OI)"
 
 
 # --------------------------------------------------------------- GIFT Nifty
+def page_lines(url):
+    """Download a web page and return its visible text as a list of lines."""
+    r = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
+                     timeout=(15, 40))
+    r.raise_for_status()
+    h = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", r.text)
+    h = html.unescape(re.sub(r"(?s)<[^>]+>", "\n", h))
+    return [ln.strip() for ln in h.splitlines() if ln.strip()]
+
+
+def number_after(lines, label, lo, hi):
+    """Find a line equal to `label` (optionally with ':') and return the first
+    number within the next few lines (or on the same line) that lies in [lo, hi]."""
+    pat = re.compile(rf"{re.escape(label)}\s*:?\s*(-?[\d,]+(?:\.\d+)?)?", re.I)
+    for i, ln in enumerate(lines):
+        m = pat.fullmatch(ln)
+        if not m:
+            continue
+        cands = [m.group(1)] if m.group(1) else lines[i + 1:i + 5]
+        for c in cands:
+            try:
+                v = float(c.replace(",", ""))
+            except ValueError:
+                continue
+            if lo <= v <= hi:
+                return v
+    return None
+
+
+def niftytrader_pcr():
+    """Headline PCR, change-in-OI PCR and max pain from niftytrader.in."""
+    lines = page_lines("https://www.niftytrader.in/nifty-put-call-ratio")
+    pcr = number_after(lines, "PCR", 0.05, 6)
+    if pcr is None:
+        raise ValueError("PCR not found on page")
+    return {
+        "pcr": pcr,
+        "chg_pcr": number_after(lines, "CHG IN OI PCR", -1e6, 1e6),
+        "max_pain": number_after(lines, "Max Pain", 10000, 50000),
+    }
+
+
+def parse_gift(lines):
+    """sgxnifty.org shows: 'Sgx Nifty' / 25,996.5 / +2.5 / 0.01%  -> (last, prev)."""
+    for i, ln in enumerate(lines):
+        if ln.lower() not in ("sgx nifty", "gift nifty") or i + 2 >= len(lines):
+            continue
+        try:
+            last = float(lines[i + 1].replace(",", ""))
+            m = re.search(r"([+\-\u2212\u25b2\u25bc])?\s*(\d+(?:\.\d+)?)", lines[i + 2])
+            chg = float(m.group(2))
+            if m.group(1) in ("-", "\u2212", "\u25bc"):
+                chg = -chg
+        except (ValueError, AttributeError):
+            continue
+        if 10000 < last < 60000 and abs(chg) < last * 0.05:
+            return last, last - chg
+    raise ValueError("GIFT Nifty value not found on page")
+
+
 def gift_nifty():
-    """Optional hook. SGX Nifty became GIFT Nifty (NSE IX) in July 2023 and has
-    no stable free API. If you find a source, return (last, previous_close)."""
-    raise NotImplementedError("no GIFT Nifty data source configured")
+    """GIFT Nifty (ex-SGX Nifty) via sgxnifty.org.
+    NOTE: that site says it is NOT affiliated with SGX/NSE/NSE IX, so treat it
+    as an unofficial indicator. Returns (last, previous_close)."""
+    return parse_gift(page_lines("https://sgxnifty.org/"))
 
 
 # name, Yahoo symbol, decimals  (alternatives to SGX/GIFT Nifty as overnight cues)
@@ -253,12 +310,16 @@ def sec_snapshot(nse, ctx):
 
 
 def sec_global(nse, ctx):
-    head = "<b>🌏 GLOBAL CUES</b> (GIFT/SGX Nifty alternative)"
+    head = "<b>🌏 GLOBAL CUES</b>"
     try:
         last, prev = gift_nifty()
-        head += f"\nGIFT Nifty: {fmt_chg(last, prev)}"
+        head += f"\nGIFT Nifty (sgxnifty.org, unofficial): {fmt_chg(last, prev)}"
+        close = ctx.get("nifty_close")
+        if close and abs(last / close - 1) < 0.05:
+            gap = last - close
+            head += f"\nImplied gap vs Nifty close: {gap:+,.0f} pts ({gap / close * 100:+.2f}%)"
     except Exception:
-        pass
+        head += "\nGIFT Nifty: ⚠️ unavailable, showing alternatives"
     rows = []
     for name, sym, dec in GLOBAL:
         try:
@@ -293,25 +354,48 @@ def sec_fiidii(nse, ctx):
 
 
 def sec_oi(nse, ctx):
-    src = "live"
-    try:
+    a = src = None
+    try:  # 1) NSE live option chain
         records = nse.get("/api/option-chain-indices?symbol=NIFTY")["records"]
         if not records.get("data"):
             raise ValueError("empty option chain")
+        a, src = analyse_chain(records), "NSE live"
     except Exception:
-        records = fo_bhavcopy_records()
-        src = f"EOD {records['asof']}, OI in lots"
-    a = analyse_chain(records)
+        try:  # 2) NSE end-of-day F&O file
+            records = fo_bhavcopy_records()
+            a, src = analyse_chain(records), f"NSE EOD {records['asof']}, OI in lots"
+        except Exception:
+            pass
+    nt = None
+    try:  # 3) headline PCR from niftytrader.in
+        nt = niftytrader_pcr()
+    except Exception:
+        pass
+    if a is None and nt is None:
+        raise RuntimeError("no options data source worked")
+
     f2 = lambda x: "n/a" if x is None else f"{x:.2f}"  # noqa: E731
-    out = [f"<b>📊 OPTIONS: PCR & OI PROFILE</b> (expiry {esc(a['expiry'])}; {esc(src)})",
-           f"PCR (this expiry): <b>{f2(a['pcr_near'])}</b> {esc(pcr_mood(a['pcr_near']))}",
-           f"PCR (all expiries): {f2(a['pcr_all'])}",
-           f"Max Pain: <b>{a['max_pain']:,}</b>"]
-    for title, key, tag in (("🧱 Resistance (top Call OI)", "resistance", "CE"),
-                            ("🛟 Support (top Put OI)", "support", "PE")):
-        rows = [f"{k:>6} {tag}  OI {lakh(v[0]):>8}  chg {lakh(v[1]):>8}"
-                for k, v in a[key]]
-        out.append(f"{title}\n<pre>" + esc("\n".join(rows)) + "</pre>")
+    title = "<b>📊 OPTIONS: PCR & OI PROFILE</b>"
+    if a:
+        title += f" (expiry {esc(a['expiry'])})"
+    out = [title]
+    if nt:
+        line = f"PCR (NiftyTrader): <b>{nt['pcr']:.2f}</b> {esc(pcr_mood(nt['pcr']))}"
+        if nt.get("chg_pcr") is not None:
+            line += f"\nChange-in-OI PCR: {nt['chg_pcr']:.2f}"
+        out.append(line)
+    if a:
+        out.append(f"PCR ({esc(src)}): {f2(a['pcr_near'])} this expiry, "
+                   f"{f2(a['pcr_all'])} all expiries")
+    mp = (nt or {}).get("max_pain") or (a or {}).get("max_pain")
+    if mp:
+        out.append(f"Max Pain: <b>{int(mp):,}</b>")
+    if a:
+        for title2, key, tag in (("🧱 Resistance (top Call OI)", "resistance", "CE"),
+                                 ("🛟 Support (top Put OI)", "support", "PE")):
+            rows = [f"{k:>6} {tag}  OI {lakh(v[0]):>8}  chg {lakh(v[1]):>8}"
+                    for k, v in a[key]]
+            out.append(f"{title2}\n<pre>" + esc("\n".join(rows)) + "</pre>")
     return "\n".join(out)
 
 
