@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Nifty pre-market briefing -> Telegram.
 
-Sections: Nifty LTP (last close), India VIX, GIFT Nifty (ex-SGX), Crude,
+Sections: Nifty LTP (last close), India VIX, global cues (GIFT/SGX alternative), Crude,
 FII/DII cash flows, PCR, Max Pain and OI profile (support/resistance).
 
 Env vars: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID. If missing, prints to console.
 Every section is isolated: if one source fails, the rest still get sent.
 """
+import csv
 import datetime as dt
 import html
+import io
 import os
 import sys
 import time
+import zipfile
 
 import requests
 
@@ -154,12 +157,86 @@ def pcr_mood(pcr):
 
 # --------------------------------------------------------------- GIFT Nifty
 def gift_nifty():
-    """SGX Nifty was replaced by GIFT Nifty (NSE IX) in July 2023.
-
-    There is no stable, free, official JSON API for it, so this is a hook.
-    Return (last, previous_close) from whatever source you choose to plug in.
-    """
+    """Optional hook. SGX Nifty became GIFT Nifty (NSE IX) in July 2023 and has
+    no stable free API. If you find a source, return (last, previous_close)."""
     raise NotImplementedError("no GIFT Nifty data source configured")
+
+
+# name, Yahoo symbol, decimals  (alternatives to SGX/GIFT Nifty as overnight cues)
+GLOBAL = [
+    ("S&P 500 futures", "ES=F", 2),
+    ("Nasdaq futures", "NQ=F", 2),
+    ("Dow futures", "YM=F", 0),
+    ("Nikkei 225", "%5EN225", 0),
+    ("Hang Seng", "%5EHSI", 0),
+    ("KOSPI", "%5EKS11", 2),
+    ("Straits Times", "%5ESTI", 2),
+    ("INDA (India ETF, US)", "INDA", 2),
+    ("USD/INR", "INR=X", 2),
+    ("Dollar Index", "DX-Y.NYB", 2),
+    ("US 10Y yield %", "%5ETNX", 2),
+    ("Gold", "GC=F", 0),
+]
+
+
+def fmt_short(last, prev, dec):
+    chg = last - prev if prev else 0
+    pct = chg / prev * 100 if prev else 0
+    return f"{last:>10,.{dec}f} {arrow(chg)} {pct:+.2f}%"
+
+
+# ------------------------------------------- F&O end-of-day bhavcopy (fallback)
+def _d(text):
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y"):
+        try:
+            return dt.datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return dt.date.min
+
+
+def parse_fo_bhavcopy(text):
+    """Convert NSE UDiFF F&O bhavcopy CSV into the same shape as the live
+    option-chain API, so analyse_chain() works on both. OI is in lots."""
+    cells, spot = {}, None
+    for row in csv.DictReader(io.StringIO(text)):
+        r = {k.strip(): (v or "").strip() for k, v in row.items() if k}
+        if r.get("TckrSymb") != "NIFTY" or r.get("OptnTp") not in ("CE", "PE"):
+            continue
+        lot = float(r.get("NewBrdLotQty") or 0) or 1.0
+        strike = int(round(float(r["StrkPric"])))
+        exp = r["XpryDt"]
+        spot = float(r.get("UndrlygPric") or 0) or spot
+        cell = cells.setdefault((strike, exp), {"strikePrice": strike, "expiryDate": exp})
+        cell[r["OptnTp"]] = {
+            "openInterest": float(r["OpnIntrst"]) / lot,
+            "changeinOpenInterest": float(r.get("ChngInOpnIntrst") or 0) / lot,
+        }
+    expiries = sorted({k[1] for k in cells}, key=_d)
+    return {"expiryDates": expiries, "underlyingValue": spot, "data": list(cells.values())}
+
+
+def fo_bhavcopy_records(max_back=7):
+    """Previous-session Nifty option chain from NSE's public EOD archive."""
+    today = dt.datetime.now(IST).date()
+    for back in range(max_back + 1):
+        d = today - dt.timedelta(days=back)
+        if d.weekday() >= 5:
+            continue
+        url = ("https://nsearchives.nseindia.com/content/fo/"
+               f"BhavCopy_NSE_FO_0_0_0_{d:%Y%m%d}_F_0000.csv.zip")
+        try:
+            r = requests.get(url, headers={"User-Agent": UA, "Referer": NSE_URL}, timeout=30)
+            if r.status_code != 200:
+                continue
+            z = zipfile.ZipFile(io.BytesIO(r.content))
+            rec = parse_fo_bhavcopy(z.read(z.namelist()[0]).decode("utf-8", "ignore"))
+        except Exception:
+            continue
+        if rec["data"]:
+            rec["asof"] = f"{d:%d-%b-%Y}"
+            return rec
+    raise RuntimeError("no F&O bhavcopy found")
 
 
 # ---------------------------------------------------------------- sections
@@ -175,16 +252,21 @@ def sec_snapshot(nse, ctx):
             f"India VIX: {fmt_chg(*vix)}")
 
 
-def sec_gift(nse, ctx):
+def sec_global(nse, ctx):
+    head = "<b>🌏 GLOBAL CUES</b> (GIFT/SGX Nifty alternative)"
     try:
         last, prev = gift_nifty()
-    except NotImplementedError:
-        return "<b>🌏 GIFT NIFTY (ex-SGX)</b>\n⚠️ no data source configured"
-    txt = f"<b>🌏 GIFT NIFTY (ex-SGX)</b>\n{fmt_chg(last, prev)}"
-    if ctx.get("nifty_close"):
-        gap = last - ctx["nifty_close"]
-        txt += f"\nImplied gap vs Nifty close: {gap:+,.0f} pts ({gap / ctx['nifty_close'] * 100:+.2f}%)"
-    return txt
+        head += f"\nGIFT Nifty: {fmt_chg(last, prev)}"
+    except Exception:
+        pass
+    rows = []
+    for name, sym, dec in GLOBAL:
+        try:
+            last, prev = yahoo(sym)
+            rows.append(f"{name:<21}{fmt_short(last, prev, dec)}")
+        except Exception:
+            rows.append(f"{name:<21}{'n/a':>10}")
+    return head + "\n<pre>" + esc("\n".join(rows)) + "</pre>"
 
 
 def sec_crude(nse, ctx):
@@ -211,11 +293,19 @@ def sec_fiidii(nse, ctx):
 
 
 def sec_oi(nse, ctx):
-    data = nse.get("/api/option-chain-indices?symbol=NIFTY")
-    a = analyse_chain(data["records"])
-    out = [f"<b>📊 OPTIONS: PCR & OI PROFILE</b> (expiry {esc(a['expiry'])})",
-           f"PCR (this expiry): <b>{a['pcr_near']:.2f}</b> {esc(pcr_mood(a['pcr_near']))}",
-           f"PCR (all expiries): {a['pcr_all']:.2f}",
+    src = "live"
+    try:
+        records = nse.get("/api/option-chain-indices?symbol=NIFTY")["records"]
+        if not records.get("data"):
+            raise ValueError("empty option chain")
+    except Exception:
+        records = fo_bhavcopy_records()
+        src = f"EOD {records['asof']}, OI in lots"
+    a = analyse_chain(records)
+    f2 = lambda x: "n/a" if x is None else f"{x:.2f}"  # noqa: E731
+    out = [f"<b>📊 OPTIONS: PCR & OI PROFILE</b> (expiry {esc(a['expiry'])}; {esc(src)})",
+           f"PCR (this expiry): <b>{f2(a['pcr_near'])}</b> {esc(pcr_mood(a['pcr_near']))}",
+           f"PCR (all expiries): {f2(a['pcr_all'])}",
            f"Max Pain: <b>{a['max_pain']:,}</b>"]
     for title, key, tag in (("🧱 Resistance (top Call OI)", "resistance", "CE"),
                             ("🛟 Support (top Put OI)", "support", "PE")):
@@ -237,7 +327,7 @@ def build_message():
     nse, ctx = NSE(), {}
     parts = [f"<b>🌅 NIFTY PRE-MARKET BRIEF</b>\n{now:%a, %d %b %Y, %H:%M} IST",
              safe("📈 MARKET SNAPSHOT", sec_snapshot, nse, ctx),
-             safe("🌏 GIFT NIFTY", sec_gift, nse, ctx),
+             safe("🌏 GLOBAL CUES", sec_global, nse, ctx),
              safe("🛢 CRUDE OIL", sec_crude, nse, ctx),
              safe("🏦 FII / DII", sec_fiidii, nse, ctx),
              safe("📊 OPTIONS", sec_oi, nse, ctx),
