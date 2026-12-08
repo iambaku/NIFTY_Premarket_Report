@@ -349,15 +349,24 @@ def send(text):
         cur += ("\n\n" if cur else "") + block
     chunks.append(cur)
     for c in chunks:
-        r = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={"chat_id": chat, "text": c, "parse_mode": "HTML",
-                  "disable_web_page_preview": "true"},
-            timeout=20,
-        )
-        if not r.ok:
-            print("Telegram error:", r.text, file=sys.stderr)
-            r.raise_for_status()
+        for attempt in range(1, 5):  # retry on slow/failed connections
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    data={"chat_id": chat, "text": c, "parse_mode": "HTML",
+                          "disable_web_page_preview": "true"},
+                    timeout=(15, 60),  # (connect, read) seconds
+                )
+                if r.ok:
+                    break
+                print(f"Telegram error (try {attempt}):", r.text, file=sys.stderr)
+                if 400 <= r.status_code < 500 and r.status_code != 429:
+                    r.raise_for_status()  # bad token/chat id: retrying won't help
+            except (requests.ConnectionError, requests.Timeout) as e:
+                print(f"Network issue (try {attempt}): {e}", file=sys.stderr)
+            if attempt == 4:
+                raise SystemExit("Could not deliver message to Telegram")
+            time.sleep(5 * attempt)
 
 
 if __name__ == "__main__":
