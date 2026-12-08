@@ -1,0 +1,22 @@
+name: Nifty pre-market brief
+
+on:
+  schedule:
+    # 03:00 UTC = 08:30 IST, Monday to Friday
+    - cron: "0 3 * * 1-5"
+  workflow_dispatch:   # manual "Run workflow" button for testing
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python premarket.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
